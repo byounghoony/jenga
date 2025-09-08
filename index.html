@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>3D Jenga</title>
+<style>
+body { margin:0; overflow:hidden; }
+#score { position:absolute; top:10px; left:10px; font:700 18px system-ui; color:#222; }
+#gameover { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); font:800 40px system-ui; color:#e11; display:none; }
+</style>
+</head>
+<body>
+<div id="score">점수: 0</div>
+<div id="gameover">게임 오버!</div>
+
+<script type="module">
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.150.1/build/three.module.js";
+import { OrbitControls } from "./js/three/OrbitControls.js";
+import * as CANNON from "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js";
+
+let scene, camera, renderer, controls;
+let world, blocks = [], score = 0, gameOver = false;
+let selectedBlock = null, pickOffset = new THREE.Vector3();
+let mouse = new THREE.Vector2(), raycaster = new THREE.Raycaster();
+let canLift = false, originalPos = new THREE.Vector3();
+let lastClientY = null;
+
+// ---------------- 텍스쳐 생성 ----------------
+function randomWoodColors() {
+    const baseColors = [['#c8aa78','#b28e5a'], ['#d2b48c','#a67b5b'], ['#deb887','#a0522d'], ['#f5deb3','#d2b48c']];
+    return baseColors[Math.floor(Math.random()*baseColors.length)];
+}
+function generateWoodTexture(c1,c2){
+    const size=256, canvas=document.createElement('canvas');
+    canvas.width=size; canvas.height=64;
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle=c1; ctx.fillRect(0,0,size,64); 
+    for(let i=0;i<80;i++){ ctx.strokeStyle=c2; ctx.lineWidth=Math.random()*1.5+0.5; const x=Math.random()*size;
+        ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,64); ctx.stroke();
+    }
+    return new THREE.CanvasTexture(canvas);
+}
+function createBlockMaterial(){
+    const colors=randomWoodColors();
+    return new THREE.MeshStandardMaterial({map: generateWoodTexture(colors[0],colors[1])});
+}
+
+// ---------------- 초기화 ----------------
+init();
+animate();
+
+function init(){
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xf5f5f5);
+
+    camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.1, 1000);
+    camera.position.set(12,18,28);
+
+    renderer = new THREE.WebGLRenderer({antialias:true});
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.target.set(0,5,0);
+
+    const dir = new THREE.DirectionalLight(0xffffff,1.1);
+    dir.position.set(10,20,10); dir.castShadow=true;
+    scene.add(dir); scene.add(new THREE.AmbientLight(0xffffff,0.35));
+
+    world = new CANNON.World({gravity:new CANNON.Vec3(0,-20,0)});
+    world.broadphase = new CANNON.SAPBroadphase(world);
+    world.allowSleep = true;
+    world.solver.iterations = 50;
+    world.sleepSpeedLimit = 0.2;
+    world.sleepTimeLimit = 0.5;
+
+    const matGround = new CANNON.Material("ground");
+    const matBlock = new CANNON.Material("block");
+    world.addContactMaterial(new CANNON.ContactMaterial(matGround, matBlock,{friction:1,restitution:0}));
+    world.addContactMaterial(new CANNON.ContactMaterial(matBlock, matBlock,{friction:1,restitution:0}));
+
+    const groundBody = new CANNON.Body({mass:0,material:matGround,shape:new CANNON.Plane()});
+    groundBody.quaternion.setFromEuler(-Math.PI/2,0,0);
+    world.addBody(groundBody);
+
+    const groundMesh = new THREE.Mesh(new THREE.PlaneGeometry(60,60), new THREE.MeshStandardMaterial({color:0xbdbdbd}));
+    groundMesh.rotation.x = -Math.PI/2; groundMesh.receiveShadow = true;
+    scene.add(groundMesh);
+
+    // ---------------- 젠가 블록 생성 ----------------
+    const L=3,W=1,H=0.5,layers=18,gap=0;
+    for(let y=0;y<layers;y++){
+        const even = y%2===0;
+        for(let i=0;i<3;i++){
+            const mat = createBlockMaterial();
+            const mesh = new THREE.Mesh(new THREE.BoxGeometry(L,H,W), mat);
+            mesh.castShadow=true; mesh.receiveShadow=true;
+
+            if(even) mesh.position.set(0,H/2+y*(H+gap),(i-1)*(W+gap)+gap);
+            else mesh.position.set((i-1)*(W+gap)+gap,H/2+y*(H+gap),0);
+            scene.add(mesh);
+
+            const shape = new CANNON.Box(new CANNON.Vec3(L/2,H/2,W/2));
+            const body = new CANNON.Body({mass:0, material: matBlock, shape, type:CANNON.Body.KINEMATIC });
+            body.position.copy(mesh.position);
+            if(!even) body.quaternion.setFromEuler(0,Math.PI/2,0);
+            body.velocity.set(0,0,0);
+            body.angularVelocity.set(0,0,0);
+            body.allowSleep=true;
+            world.addBody(body);
+            if (y == 0) blocks.push({mesh, body, origMass:2, scored:true, checked:true});
+            else blocks.push({mesh, body, origMass:2, scored:true, checked:false});
+
+            setTimeout(() => {
+                for(const b of blocks){
+                    b.body.type = CANNON.Body.DYNAMIC;
+                    b.body.mass = b.origMass;
+                    b.body.updateMassProperties();
+                }
+            }, 500); // 0.5초 정도 기다린 후 적용
+        }
+    }
+
+    // ---------------- 초기 안정화: 질량 점진 증가 ----------------
+    let frameCount = 0;
+    function increaseMassStep(){
+        frameCount++;
+        blocks.forEach(b=>{
+            b.body.mass = Math.min(b.origMass, b.body.mass + b.origMass/10);
+            b.body.updateMassProperties();
+        });
+        if(frameCount < 10) requestAnimationFrame(increaseMassStep);
+    }
+    increaseMassStep();
+
+    // ---------------- 마우스 이벤트 ----------------
+    window.addEventListener("mousedown", pointerDown, {passive:false});
+    window.addEventListener("mousemove", pointerMove, {passive:false});
+    window.addEventListener("mouseup", pointerUp, {passive:false});
+    window.addEventListener("touchstart", pointerDown, {passive:false});
+    window.addEventListener("touchmove", pointerMove, {passive:false});
+    window.addEventListener("touchend", pointerUp, {passive:false});
+
+    window.addEventListener("resize", ()=>{
+        camera.aspect = innerWidth/innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth,innerHeight);
+    });
+}
+
+function setMouseFromEvent(e){
+    mouse.x = ((e.touches?e.touches[0].clientX:e.clientX)/innerWidth)*2-1;
+    mouse.y = -((e.touches?e.touches[0].clientY:e.clientY)/innerHeight)*2+1;
+}
+
+// ---------------- 블록 드래그 ----------------
+let originalQuaternion = new THREE.Quaternion();
+
+// ---------------- 블록 드래그 ----------------
+function pointerDown(e){
+    if(gameOver) return;
+    setMouseFromEvent(e);
+    raycaster.setFromCamera(mouse,camera);
+    const hits = raycaster.intersectObjects(blocks.map(b=>b.mesh));
+    if(hits.length){
+        selectedBlock = blocks.find(b=>b.mesh===hits[0].object);
+        pickOffset.copy(hits[0].point).sub(selectedBlock.mesh.position);
+        originalPos.copy(selectedBlock.body.position); 
+        originalQuaternion.copy(selectedBlock.body.quaternion); // 회전 저장
+        canLift = false; 
+        selectedBlock.body.type = CANNON.Body.KINEMATIC;
+        selectedBlock.body.angularVelocity.set(0,0,0); // 회전 초기화
+        selectedBlock.body.updateMassProperties();
+        controls.enabled = false; 
+        lastClientY = e.clientY ?? (e.touches? e.touches[0].clientY : 0);
+    };
+};
+
+function pointerMove(e){
+    if(!selectedBlock) return;
+    setMouseFromEvent(e);
+    raycaster.setFromCamera(mouse,camera);
+
+    const p = new THREE.Vector3();
+    if(raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0,1,0), -selectedBlock.body.position.y), p)){
+        const dx = p.x - pickOffset.x - selectedBlock.body.position.x;
+        const dz = p.z - pickOffset.z - selectedBlock.body.position.z;
+        selectedBlock.body.position.x += dx * 0.2;
+        selectedBlock.body.position.z += dz * 0.2;
+    }
+
+    // 항상 원래 회전 유지
+    selectedBlock.body.quaternion.copy(originalQuaternion);
+
+    const distXZ = Math.hypot(selectedBlock.body.position.x-originalPos.x, selectedBlock.body.position.z-originalPos.z);
+    if(distXZ>1.5) canLift = true;
+
+    if(canLift){
+        const clientY = e.clientY ?? (e.touches? e.touches[0].clientY : lastClientY);
+        if(lastClientY!==null){
+            const dy = lastClientY - clientY;
+            selectedBlock.body.position.y += dy*0.02;
+            if(selectedBlock.body.position.y<0.5) selectedBlock.body.position.y=0.5;
+        }
+        lastClientY = clientY;
+    }
+}
+
+function pointerUp(e){
+    if(!selectedBlock) return;
+    const body = selectedBlock.body;
+
+    // DYNAMIC으로 전환
+    body.type = CANNON.Body.DYNAMIC;
+    body.mass = selectedBlock.origMass;
+    body.updateMassProperties();
+
+    // 원래 회전 유지
+    body.quaternion.copy(originalQuaternion);
+    body.angularVelocity.set(0,0,0);
+
+    // 충돌 감지를 위해 wakeUp
+    body.wakeUp();
+
+    // 약간의 초기 속도 주기 (중력 방향)
+    body.velocity.set(0, -0.001, 0);
+
+    // 👉 점수 체크 다시 활성화
+    selectedBlock.scored = false;
+
+    selectedBlock = null;
+    canLift = false;
+    controls.enabled = true;
+    lastClientY = null;
+}
+
+// ===== 애니메이션 루프 =====
+function animate(){
+    requestAnimationFrame(animate);
+    world.step(1/60);
+
+    const maxY = Math.max(...blocks.map(bb => bb.body.position.y));
+
+    for(const b of blocks){
+        b.mesh.position.copy(b.body.position);
+        b.mesh.quaternion.copy(b.body.quaternion);
+
+        // 점수 조건
+        if(!b.scored && !gameOver){
+            const isAboveTop = b.body.position.y > maxY - 0.25;
+            const isStable = b.body.velocity.length() < 0.2;
+            let hasSupport = false;
+
+            for(const other of blocks){
+                if(other === b) continue;
+                const dx = Math.abs(other.body.position.x - b.body.position.x);
+                const dz = Math.abs(other.body.position.z - b.body.position.z);
+                const dy = b.body.position.y - other.body.position.y;
+
+                if(dx < 2.0 && dz < 2.0 && dy > 0.4 && dy < 0.6){
+                    hasSupport = true;
+                    break;
+                }
+            }
+
+            if(isAboveTop && isStable && hasSupport){
+                b.scored = true;
+                score++;
+                document.getElementById("score").textContent = "점수: " + score;
+            }
+        }
+
+        // 게임오버 조건: 시작 후 안정화 시간 지나고, 바닥층 제외, 떨어지거나 탑보다 많이 내려간 경우
+        const bottomLayerY = 0.25; // 맨 아래층 y
+        for (const b of blocks) {
+            // 바닥층 제외
+            if (b.checked) continue;
+            // 바닥에 닿으면 게임오버
+            if (b.body.position.y < 0.25) {
+                gameOver = true;
+                document.getElementById("gameover").style.display = "block";
+                break;
+            }
+        }
+    }
+
+    renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
